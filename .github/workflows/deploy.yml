@@ -473,36 +473,58 @@ jobs:
       WEB_IMAGE: ${{ needs.prepare.outputs.registry }}-web@${{ needs.build-web.outputs.web }}
       MIGRATION_IMAGE: ${{ needs.prepare.outputs.registry }}-migration@${{ needs.build-api.outputs.migration }}
       SSHPASS: ${{ secrets.VPS_PASSWORD }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
     steps:
       - uses: actions/checkout@v4
+      # Deploy key first. The root password stays only as a transition fallback:
+      # once a deploy logs "SSH with deploy key", VPS_PASSWORD can be removed from
+      # this repository. Password login on the shared VPS itself is not changed.
       - name: Prepare authenticated SSH transport
         run: |
-          test -n "$SSHPASS" || { echo 'Missing GitHub secret VPS_PASSWORD.' >&2; exit 1; }
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq sshpass
-          mkdir -p ~/.ssh
+          mkdir -p ~/.ssh "$HOME/.local/bin"
           chmod 700 ~/.ssh
           cp .github/ssh_known_hosts ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
+          if [ -n "$DEPLOY_SSH_KEY" ]; then
+            printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/vox_deploy
+            chmod 600 ~/.ssh/vox_deploy
+            ssh-keygen -y -f ~/.ssh/vox_deploy >/dev/null || { echo 'DEPLOY_SSH_KEY is not a valid private key.' >&2; exit 1; }
+            auth_options="IdentityFile ~/.ssh/vox_deploy
+              IdentitiesOnly yes
+              PreferredAuthentications publickey
+              PasswordAuthentication no
+              BatchMode yes"
+            printf '#!/usr/bin/env bash\nexec ssh vox-deploy "$@"\n' > "$HOME/.local/bin/vox-ssh"
+            echo 'SSH with deploy key.'
+          else
+            test -n "$SSHPASS" || { echo 'Missing GitHub secrets DEPLOY_SSH_KEY and VPS_PASSWORD.' >&2; exit 1; }
+            echo '::warning::Deploying with VPS_PASSWORD. Add the DEPLOY_SSH_KEY secret to stop using the root password.'
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq sshpass
+            auth_options="PreferredAuthentications password
+              PubkeyAuthentication no
+              NumberOfPasswordPrompts 1"
+            printf '#!/usr/bin/env bash\nexec sshpass -e ssh vox-deploy "$@"\n' > "$HOME/.local/bin/vox-ssh"
+          fi
+          chmod 700 "$HOME/.local/bin/vox-ssh"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cat > ~/.ssh/config <<EOF
           Host vox-deploy
               HostName $VPS_HOST
               User $VPS_USER
               StrictHostKeyChecking yes
               UserKnownHostsFile ~/.ssh/known_hosts
-              PreferredAuthentications password
-              PubkeyAuthentication no
-              NumberOfPasswordPrompts 1
+              $auth_options
               ConnectTimeout 20
           EOF
           chmod 600 ~/.ssh/config
-          sshpass -e ssh vox-deploy 'command -v docker && docker compose version && command -v nginx && command -v certbot'
+          "$HOME/.local/bin/vox-ssh" 'command -v docker && docker compose version && command -v nginx && command -v certbot'
       - name: Transfer operational files only (no source, dependencies or builds)
         run: |
           printf 'API_IMAGE=%s\nWEB_IMAGE=%s\nMIGRATION_IMAGE=%s\n' "$API_IMAGE" "$WEB_IMAGE" "$MIGRATION_IMAGE" > release.env
-          sshpass -e ssh vox-deploy "mkdir -p '$APP_ROOT/releases/$RELEASE'"
+          vox-ssh "mkdir -p '$APP_ROOT/releases/$RELEASE'"
           tar -czf - docker-compose.yml release.env .github/scripts/remote-deploy.sh .github/scripts/remote-health-check.sh .github/scripts/configure-host.sh |
-            sshpass -e ssh vox-deploy "tar -xzf - -C '$APP_ROOT/releases/$RELEASE'"
+            vox-ssh "tar -xzf - -C '$APP_ROOT/releases/$RELEASE'"
       - name: Deploy from GHCR, migrate once and verify health
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -512,4 +534,4 @@ jobs:
           PUBLISH_DEMO_CATALOG: ${{ inputs.publish_demo_catalog && 'true' || 'false' }}
         run: |
           printf '%s\n' "$REGISTRY_TOKEN" |
-            sshpass -e ssh vox-deploy "APP_ROOT='$APP_ROOT' RELEASE='$RELEASE' DEPLOY_PORT='$DEPLOY_PORT' GHCR_USER='$REGISTRY_USER' CREATE_TEST_ADMIN='$CREATE_TEST_ADMIN' SEED_DEMO_DATA='$SEED_DEMO_DATA' PUBLISH_DEMO_CATALOG='$PUBLISH_DEMO_CATALOG' bash '$APP_ROOT/releases/$RELEASE/.github/scripts/remote-deploy.sh'"
+            vox-ssh "APP_ROOT='$APP_ROOT' RELEASE='$RELEASE' DEPLOY_PORT='$DEPLOY_PORT' GHCR_USER='$REGISTRY_USER' CREATE_TEST_ADMIN='$CREATE_TEST_ADMIN' SEED_DEMO_DATA='$SEED_DEMO_DATA' PUBLISH_DEMO_CATALOG='$PUBLISH_DEMO_CATALOG' bash '$APP_ROOT/releases/$RELEASE/.github/scripts/remote-deploy.sh'"
